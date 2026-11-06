@@ -38,12 +38,19 @@ type ClusterMgrConfigAPI interface {
 	SetConfig(ctx context.Context, key, value string) error
 }
 
+// BalancePolicy carries balance constraints for volume unit allocation,
+// zero value means a normal (non-balance) alloc with no target-disk filter.
+type BalancePolicy struct {
+	IsBalance           bool
+	DstLeadFreeChunkCnt int64
+}
+
 type ClusterMgrVolumeAPI interface {
 	GetVolumeInfo(ctx context.Context, Vid proto.Vid) (ret *VolumeInfoSimple, err error)
 	LockVolume(ctx context.Context, Vid proto.Vid, epoch uint32) (err error)
 	UnlockVolume(ctx context.Context, Vid proto.Vid, epoch uint32) (err error)
 	UpdateVolume(ctx context.Context, newVuid, oldVuid proto.Vuid, newDiskID proto.DiskID) (err error)
-	AllocVolumeUnit(ctx context.Context, vuid proto.Vuid, excludes []proto.DiskID, isBalance bool) (ret *AllocVunitInfo, err error)
+	AllocVolumeUnit(ctx context.Context, vuid proto.Vuid, excludes []proto.DiskID, balance BalancePolicy) (ret *AllocVunitInfo, err error)
 	ReleaseVolumeUnit(ctx context.Context, vuid proto.Vuid, diskID proto.DiskID) (err error)
 	ListDiskVolumeUnits(ctx context.Context, diskID proto.DiskID) (ret []*VunitInfoSimple, err error)
 	ListVolume(ctx context.Context, marker proto.Vid, count int) (volInfo []*VolumeInfoSimple, retVid proto.Vid, err error)
@@ -620,7 +627,7 @@ func (c *clustermgrClient) UpdateVolume(ctx context.Context, newVuid, oldVuid pr
 
 // AllocVolumeUnit alloc volume unit
 func (c *clustermgrClient) AllocVolumeUnit(ctx context.Context, vuid proto.Vuid, excludes []proto.DiskID,
-	isBalance bool,
+	balance BalancePolicy,
 ) (*AllocVunitInfo, error) {
 	c.rwLock.Lock()
 	defer c.rwLock.Unlock()
@@ -629,7 +636,11 @@ func (c *clustermgrClient) AllocVolumeUnit(ctx context.Context, vuid proto.Vuid,
 
 	span.Debugf("alloc volume unit: args vuid[%d]", vuid)
 	ret := &AllocVunitInfo{}
-	info, err := c.client.AllocVolumeUnit(ctx, &cmapi.AllocVolumeUnitArgs{Vuid: vuid, IsBalance: isBalance})
+	info, err := c.client.AllocVolumeUnit(ctx, &cmapi.AllocVolumeUnitArgs{
+		Vuid:                vuid,
+		IsBalance:           balance.IsBalance,
+		DstLeadFreeChunkCnt: balance.DstLeadFreeChunkCnt,
+	})
 	if err != nil {
 		span.Errorf("alloc volume unit failed: err[%+v]", err)
 		return nil, err
