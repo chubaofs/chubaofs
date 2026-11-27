@@ -2,6 +2,7 @@ package auditlog
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -124,8 +125,6 @@ func TestFilterRun(t *testing.T) {
 	for range [100000]struct{}{} {
 		require.False(t, f.Filter(&auditlog))
 	}
-	require.Equal(t, int64(1), f.reset)
-	f.and.Push(f.and.Pop())
 
 	cfgString := `{
 		"must":{
@@ -145,7 +144,26 @@ func TestFilterRun(t *testing.T) {
 	for range [100000]struct{}{} {
 		require.False(t, f.Filter(&auditlog))
 	}
-	require.Equal(t, int64(1), f.reset)
+}
+
+func TestFilterConcurrent(t *testing.T) {
+	f, err := newFilter(FilterConfig{
+		Must:    Conditions{"term": {"ReqType": "REQ", "RespLength": "19"}},
+		MustNot: Conditions{"term": {"module": "rpc"}, "match": {"path": "/nosuch"}},
+	})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10000; j++ {
+				require.True(t, f.Filter(&auditlog))
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func Benchmark_FilterSimple(b *testing.B) {
@@ -167,6 +185,20 @@ func Benchmark_FilterPriority(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		f.Filter(&auditlog)
 	}
+}
+
+func Benchmark_FilterPriorityParallel(b *testing.B) {
+	f, err := newFilter(FilterConfig{
+		Must:    Conditions{"range": {"Duration": "1-20,30-100"}},
+		MustNot: Conditions{"term": {"module": "rpc", "method": "GET"}, "match": {"path": "//service"}},
+	})
+	require.NoError(b, err)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			f.Filter(&auditlog)
+		}
+	})
 }
 
 func Benchmark_FilterComplex(b *testing.B) {
