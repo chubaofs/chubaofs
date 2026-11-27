@@ -15,14 +15,12 @@
 package auditlog
 
 import (
-	"container/heap"
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 )
 
 // LogFilter filter log with queries.
@@ -44,27 +42,15 @@ type FilterConfig struct {
 // regexp // regexp
 // range  // int range, multi-ranges like "200-203,410-420,500-"
 // map[field]string or map[field][]string
-type Conditions map[string]map[string]interface{}
+type Conditions map[string]map[string]any
 
 type condFunc func(*AuditLog) bool
 
-type condition struct {
-	Func     condFunc
-	Priority int64
-}
-
-type condQueue []condition
-
-func (q condQueue) Len() int            { return len(q) }
-func (q condQueue) Less(i, j int) bool  { return q[i].Priority > q[j].Priority }
-func (q condQueue) Swap(i, j int)       { q[i], q[j] = q[j], q[i] }
-func (q *condQueue) Push(x interface{}) { *q = append(*q, x.(condition)) }
-func (q *condQueue) Pop() interface{} {
-	old := *q
-	n := len(old)
-	item := old[n-1]
-	*q = old[0 : n-1]
-	return item
+// condWithCost pairs a compiled condition with its estimated evaluation
+// cost, used to order conditions once at construction time.
+type condWithCost struct {
+	fn   condFunc
+	cost int
 }
 
 type filters struct {
@@ -92,22 +78,22 @@ func (fs *filters) Filter(log *AuditLog) bool {
 	return false
 }
 
+// filter is immutable after construction: and/or are plain condition slices
+// ordered by estimated cost, so Filter takes no locks and touches no shared
+// writable state on the hot path.
 type filter struct {
-	lock  sync.RWMutex
-	and   condQueue
-	or    condQueue
-	count int64
-	reset int64
+	and []condFunc
+	or  []condFunc
 }
 
-func getConditions(operation, field string, value interface{}) ([]condFunc, error) {
+func getConditions(operation, field string, value any) ([]condFunc, error) {
 	var values []string
 	switch val := value.(type) {
 	case string:
 		values = []string{val}
 	case []string:
 		values = val[:]
-	case []interface{}:
+	case []any:
 		for idx := range val {
 			if x, ok := val[idx].(string); ok {
 				values = append(values, x)
@@ -129,8 +115,7 @@ func getConditions(operation, field string, value interface{}) ([]condFunc, erro
 
 func newFilter(cfg FilterConfig) (*filter, error) {
 	f := new(filter)
-	f.lock.Lock()
-	defer f.lock.Unlock()
+	var and, or []condWithCost
 	for operation, fields := range cfg.Must {
 		for field, value := range fields {
 			conds, err := getConditions(operation, field, value)
@@ -138,7 +123,7 @@ func newFilter(cfg FilterConfig) (*filter, error) {
 				return nil, err
 			}
 			for idx := range conds {
-				f.and = append(f.and, condition{Func: conds[idx]})
+				and = append(and, condWithCost{fn: conds[idx], cost: condCost(operation, field)})
 			}
 		}
 	}
@@ -149,9 +134,9 @@ func newFilter(cfg FilterConfig) (*filter, error) {
 				return nil, err
 			}
 			for idx := range conds {
-				f.and = append(f.and, condition{
-					Func: func(log *AuditLog) bool { return !conds[idx](log) },
-				})
+				cond := conds[idx]
+				notCond := func(log *AuditLog) bool { return !cond(log) }
+				and = append(and, condWithCost{fn: notCond, cost: condCost(operation, field)})
 			}
 		}
 	}
@@ -162,48 +147,72 @@ func newFilter(cfg FilterConfig) (*filter, error) {
 				return nil, err
 			}
 			for idx := range conds {
-				f.or = append(f.or, condition{Func: conds[idx]})
+				or = append(or, condWithCost{fn: conds[idx], cost: condCost(operation, field)})
 			}
 		}
 	}
+
+	// order cheap conditions first so they short-circuit expensive ones,
+	// replacing the runtime priority heap that cost a lock and atomics per log
+	sortCondsByCost(and)
+	sortCondsByCost(or)
+	f.and = condsOf(and)
+	f.or = condsOf(or)
 	return f, nil
 }
 
-func (f *filter) Filter(log *AuditLog) bool {
-	if atomic.LoadInt64(&f.count) > 10000 {
-		atomic.StoreInt64(&f.count, 0)
-		atomic.AddInt64(&f.reset, 1)
-		// reset priority
-		f.lock.Lock()
-		heap.Init(&f.and)
-		heap.Init(&f.or)
-		f.lock.Unlock()
+// condCost estimates the evaluation cost of a condition on a single log.
+func condCost(operation, field string) int {
+	cost := 0
+	switch field {
+	case "req_header", "ReqHeader", "resp_header", "RespHeader":
+		// header fields re-encode the whole map on every evaluation,
+		// a distinct class costlier than any single-field condition (max 10)
+		cost += 20
+	case "resp_body", "RespBody":
+		cost += 5
 	}
+	switch operation {
+	case "term", "range":
+		cost += 1
+	case "match":
+		cost += 3
+	case "regexp":
+		cost += 5
+	}
+	return cost
+}
 
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+func sortCondsByCost(conds []condWithCost) {
+	sort.SliceStable(conds, func(i, j int) bool { return conds[i].cost < conds[j].cost })
+}
 
+func condsOf(conds []condWithCost) []condFunc {
+	if len(conds) == 0 {
+		return nil
+	}
+	fns := make([]condFunc, len(conds))
+	for idx := range conds {
+		fns[idx] = conds[idx].fn
+	}
+	return fns
+}
+
+// Filter reports whether the log matches this filter. It is safe for
+// concurrent use without locking.
+func (f *filter) Filter(log *AuditLog) bool {
 	for idx := range f.and {
-		if !f.and[idx].Func(log) {
-			atomic.AddInt64(&f.and[idx].Priority, 1)
-			if idx > 0 {
-				atomic.AddInt64(&f.count, 1)
-			}
+		if !f.and[idx](log) {
 			return false
 		}
 	}
 
-	hasor := len(f.or) > 0
 	for idx := range f.or {
-		if f.or[idx].Func(log) {
-			atomic.AddInt64(&f.or[idx].Priority, 1)
-			if idx > 0 {
-				atomic.AddInt64(&f.count, 1)
-			}
+		if f.or[idx](log) {
 			return true
 		}
 	}
-	return !hasor
+	return len(f.or) == 0
 }
 
 func parse(operation, field, value string) (condFunc, error) {
