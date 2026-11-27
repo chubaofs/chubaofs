@@ -17,6 +17,7 @@ package clustermgr
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 
@@ -143,20 +144,20 @@ func (s *Service) VolumeAllocatedList(c *rpc.Context) {
 }
 
 func clientIP(r *http.Request) string {
-	ip := r.Header.Get("X-Real-Ip")
+	ip := strings.TrimSpace(r.Header.Get("X-Real-Ip"))
 	if ip == "" {
-		ip = r.Header.Get("X-Forwarded-For")
+		// X-Forwarded-For is "client, proxy1, proxy2": the first entry is the client.
+		ip = strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])
 	}
 	if ip == "" {
 		ip = r.RemoteAddr
 	}
 
-	if strings.Contains(ip, ":") {
-		index := strings.Index(ip, ":")
-		ip = ip[:index]
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		return host
 	}
 
-	return ip
+	return strings.TrimSuffix(strings.TrimPrefix(ip, "["), "]")
 }
 
 func (s *Service) VolumeUpdate(c *rpc.Context) {
