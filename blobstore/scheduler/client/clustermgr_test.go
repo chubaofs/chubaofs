@@ -44,6 +44,45 @@ func TestDiskInfoSimpleIsRepaired(t *testing.T) {
 	require.False(t, disk.IsRepaired())
 }
 
+// The oversold chunk headroom is reported by clustermgr as a separate field, and the
+// scheduler must see it as the disk's allocatable chunk count: clustermgr allocates with
+// max(free, oversold) as the disk weight, so balancing on the bare free count would move
+// data away from disks that still have room to take chunks.
+func TestListClusterDisksWithOversoldFreeChunk(t *testing.T) {
+	cli := NewClusterMgrClient(&cmapi.Config{}).(*clustermgrClient)
+	cli.client = NewMockClusterManager(gomock.NewController(t))
+
+	ctx := context.Background()
+	any := gomock.Any()
+	newDisk := func(diskID proto.DiskID, freeChunkCnt, oversoldFreeChunkCnt int64) *cmapi.BlobNodeDiskInfo {
+		return &cmapi.BlobNodeDiskInfo{
+			DiskInfo: cmapi.DiskInfo{ClusterID: 1, Idc: "z0", Status: proto.DiskStatusNormal},
+			DiskHeartBeatInfo: cmapi.DiskHeartBeatInfo{
+				DiskID:               diskID,
+				MaxChunkCnt:          1024,
+				FreeChunkCnt:         freeChunkCnt,
+				OversoldFreeChunkCnt: oversoldFreeChunkCnt,
+			},
+		}
+	}
+
+	oversoldDisk := newDisk(1, 0, 300)  // normal slots used up, oversold headroom remains
+	unconfigured := newDisk(2, 500, 0)  // chunk_oversold_ratio not set, clustermgr keeps oversold at 0
+	beyondOversold := newDisk(3, 0, -8) // used past the oversold ceiling, oversold count turns negative
+
+	cli.client.(*MockClusterManager).EXPECT().ListDisk(any, any).Return(cmapi.ListDiskRet{
+		Disks:  []*cmapi.BlobNodeDiskInfo{oversoldDisk, unconfigured, beyondOversold},
+		Marker: defaultListDiskMarker,
+	}, nil)
+
+	disks, err := cli.ListClusterDisks(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 3, len(disks))
+	require.Equal(t, int64(300), disks[0].FreeChunkCnt)
+	require.Equal(t, int64(500), disks[1].FreeChunkCnt)
+	require.Equal(t, int64(0), disks[2].FreeChunkCnt)
+}
+
 func TestShardNodeDiskInfoMethods(t *testing.T) {
 	disk := &ShardNodeDiskInfo{}
 

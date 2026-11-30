@@ -388,6 +388,10 @@ func (disk *DiskInfoSimple) set(info *clustermgr.BlobNodeDiskInfo) {
 	disk.Used = info.Used
 	disk.Free = info.Free
 	disk.Size = info.Size
+
+	if info.OversoldFreeChunkCnt > info.FreeChunkCnt {
+		disk.FreeChunkCnt = info.OversoldFreeChunkCnt
+	}
 }
 
 // ShardNodeDiskInfo diskInfo for shard node
