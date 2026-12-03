@@ -238,13 +238,6 @@ func confCheck(cfg *StreamConfig) error {
 		cfg.MemPoolSizeClasses = getDefaultMempoolSize()
 	}
 
-	for mode, quorum := range cfg.CodeModesPutQuorums {
-		tactic := mode.Tactic()
-		if quorum < tactic.N+tactic.L+1 || quorum > mode.GetShardNum() {
-			return errors.Newf("invalid put quorum(%d) in codemode(%d): %+v", quorum, mode, tactic)
-		}
-	}
-
 	defaulter.Equal(&cfg.MaxBlobSize, defaultMaxBlobSize)
 	defaulter.IntegerLessOrEqual(&cfg.VolumePunishIntervalS, 60)
 	defaulter.LessOrEqual(&cfg.DiskPunishIntervalS, defaultDiskPunishIntervalS)
@@ -296,6 +289,25 @@ func confCheck(cfg *StreamConfig) error {
 	return nil
 }
 
+// validatePutQuorums validates code_mode_put_quorums. Must be called
+// after LoadExtendCodemode so that extended codemodes (240-255) from
+// the cluster are already registered.
+// A mode that is neither built-in nor loaded from the cluster is a
+// user misconfiguration — panic, same as the original mode.Tactic() behavior.
+func validatePutQuorums(cfg *StreamConfig) error {
+	for mode, quorum := range cfg.CodeModesPutQuorums {
+		if !mode.IsValid() {
+			panic(fmt.Sprintf("code_mode_put_quorums: codemode %d is not registered "+
+				"(neither built-in nor loaded from cluster), please check config", mode))
+		}
+		tactic := mode.Tactic()
+		if quorum < tactic.N+tactic.L+1 || quorum > mode.GetShardNum() {
+			return errors.Newf("invalid put quorum(%d) in codemode(%d): %+v", quorum, mode, tactic)
+		}
+	}
+	return nil
+}
+
 // NewStreamHandler returns a stream handler
 func NewStreamHandler(cfg *StreamConfig, stopCh <-chan struct{}) (h StreamHandler, e error) {
 	if e = confCheck(cfg); e != nil {
@@ -331,6 +343,9 @@ func NewStreamHandler(cfg *StreamConfig, stopCh <-chan struct{}) (h StreamHandle
 	if err = clustermgr.LoadExtendCodemode(context.Background(), handler.clusterController); err != nil {
 		e = errors.Newf("load extend codemode failed, err: %+v", err)
 		return
+	}
+	if e = validatePutQuorums(cfg); e != nil {
+		return nil, e
 	}
 	rawCodeModePolicies, err := handler.clusterController.GetConfig(context.Background(), proto.CodeModeConfigKey)
 	if err != nil {
