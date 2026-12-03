@@ -71,6 +71,41 @@ func TestAccessStreamConfig(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestValidatePutQuorums(t *testing.T) {
+	// built-in modes with valid quorum: must pass.
+	valid := &StreamConfig{
+		CodeModesPutQuorums: map[codemode.CodeMode]int{
+			codemode.EC15P12:  16, // valid range [16, 27]
+			codemode.EC6P10L2: 18, // valid range [9, 18]
+		},
+	}
+	require.NoError(t, validatePutQuorums(valid))
+
+	// built-in mode with too-small quorum: must error.
+	tooSmall := &StreamConfig{
+		CodeModesPutQuorums: map[codemode.CodeMode]int{
+			codemode.EC15P12: 1, // < N+L+1=16
+		},
+	}
+	require.Error(t, validatePutQuorums(tooSmall))
+
+	// built-in mode with too-large quorum: must error.
+	tooLarge := &StreamConfig{
+		CodeModesPutQuorums: map[codemode.CodeMode]int{
+			codemode.EC6P10L2: 19, // > GetShardNum=18
+		},
+	}
+	require.Error(t, validatePutQuorums(tooLarge))
+
+	// unregistered extend mode: must panic (treated as misconfiguration).
+	unregistered := &StreamConfig{
+		CodeModesPutQuorums: map[codemode.CodeMode]int{
+			codemode.CodeMode(240): 6,
+		},
+	}
+	require.Panics(t, func() { _ = validatePutQuorums(unregistered) })
+}
+
 func TestAccessStreamNew(t *testing.T) {
 	require.Equal(t, idc, streamer.IDC)
 
