@@ -48,6 +48,11 @@ func (h *Handler) PutAt(ctx context.Context, rc io.Reader,
 	if err != nil {
 		return err
 	}
+	if err := h.clusterController.EnsureEncoder(ctx, clusterID, volume.CodeMode); err != nil {
+		span.Warnf("ensure codemode encoder cluster(%d) mode(%d) failed: %v",
+			clusterID, volume.CodeMode, err)
+		return err
+	}
 	encoder := h.clusterController.GetEncoder(volume.CodeMode)
 
 	readSize := int(size)

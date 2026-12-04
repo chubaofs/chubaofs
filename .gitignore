@@ -27,4 +27,5 @@ blobstore/cpp/build
 blobstore/cpp/**/*.pb.cc
 blobstore/cpp/**/*.pb.h
 blobstore/run/
-.cursor
+.cursor   
+.qoder
