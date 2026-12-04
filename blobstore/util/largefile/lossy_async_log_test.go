@@ -29,17 +29,20 @@ import (
 )
 
 type lossyTestWriter struct {
-	block  chan struct{}
-	logged chan []byte
-	closed chan struct{}
-	err    error
+	block     chan struct{}
+	started   chan struct{}
+	startOnce sync.Once
+	logged    chan []byte
+	closed    chan struct{}
+	err       error
 }
 
 func newLossyTestWriter(blocked bool) *lossyTestWriter {
 	w := &lossyTestWriter{
-		block:  make(chan struct{}),
-		logged: make(chan []byte, 1024),
-		closed: make(chan struct{}),
+		block:   make(chan struct{}),
+		started: make(chan struct{}),
+		logged:  make(chan []byte, 1024),
+		closed:  make(chan struct{}),
 	}
 	if !blocked {
 		close(w.block)
@@ -47,7 +50,11 @@ func newLossyTestWriter(blocked bool) *lossyTestWriter {
 	return w
 }
 
+// Log closes started on the first call, before blocking, so tests can wait
+// until the consumer goroutine has taken a line off the queue instead of
+// racing the scheduler.
 func (w *lossyTestWriter) Log(b []byte) error {
+	w.startOnce.Do(func() { close(w.started) })
 	<-w.block
 	// the writer contract allows b to be recycled after Log returns, so
 	// keep a copy of it for the test assertions
@@ -59,6 +66,13 @@ func (w *lossyTestWriter) Close() error {
 	close(w.closed)
 	return nil
 }
+
+// waitTimeout bounds every positive wait (a signal that must arrive) and every
+// deadlock guard. It is deliberately far above what these operations need: on
+// this single-writer path a line takes microseconds, so the timeout only fires
+// when something is really stuck. Keeping it tight would turn scheduling
+// delays on a busy or CPU-throttled CI container into false failures.
+const waitTimeout = 10 * time.Second
 
 func returnIn(t *testing.T, d time.Duration, f func()) {
 	t.Helper()
@@ -79,7 +93,7 @@ func TestLossyAsyncLogDropWhenFull(t *testing.T) {
 	l := NewLossyAsyncLog(under, LossyAsyncLogOptions{QueueSize: 4, DropWhenFull: true, CloseTimeout: time.Second})
 
 	// one line in consumer and the rest in queue, then drop when queue is full
-	returnIn(t, time.Second, func() {
+	returnIn(t, waitTimeout, func() {
 		for i := 0; i < 100; i++ {
 			require.NoError(t, l.Log([]byte{byte(i)}))
 		}
@@ -139,9 +153,20 @@ func TestLossyAsyncLogDropRateLimited(t *testing.T) {
 	log.SetOutput(errBuf)
 	defer log.SetOutput(os.Stderr)
 
-	// 1 line in the consumer, 1 in the queue, the rest dropped
+	// Put one line in the consumer and wait until it is blocked inside the
+	// writer: otherwise whether the consumer has taken a line off the queue
+	// depends on the scheduler, and on a single-core CI container it usually
+	// has not, which makes the drop count off by one.
 	const lines = 2501
-	for i := 0; i < lines; i++ {
+	require.NoError(t, l.Log([]byte{0}))
+	select {
+	case <-under.started:
+	case <-time.After(waitTimeout):
+		t.Fatal("consumer did not start")
+	}
+
+	// 1 line in the consumer, 1 in the queue, the rest dropped
+	for i := 1; i < lines; i++ {
 		require.NoError(t, l.Log([]byte{byte(i)}))
 	}
 	close(under.block)
@@ -175,21 +200,22 @@ func TestLossyAsyncLogClose(t *testing.T) {
 		// empty queue: close immediately
 		under := newLossyTestWriter(false)
 		l := NewLossyAsyncLog(under, LossyAsyncLogOptions{QueueSize: 4, CloseTimeout: time.Minute})
-		returnIn(t, time.Second, func() { require.NoError(t, l.Close()) })
+		returnIn(t, waitTimeout, func() { require.NoError(t, l.Close()) })
 		<-under.closed
 		// dropped after closed
 		require.NoError(t, l.Log([]byte("x")))
 		require.Equal(t, 0, len(under.logged))
 	}
 	{
-		// flush queued lines before closing file
+		// flush queued lines before closing file; the timer only makes the
+		// writer release while Close is already waiting, it is not a deadline
 		under := newLossyTestWriter(true)
 		l := NewLossyAsyncLog(under, LossyAsyncLogOptions{QueueSize: 4, CloseTimeout: time.Minute})
 		for i := 0; i < 4; i++ {
 			require.NoError(t, l.Log([]byte{byte(i)}))
 		}
 		time.AfterFunc(100*time.Millisecond, func() { close(under.block) })
-		returnIn(t, time.Second, func() { require.NoError(t, l.Close()) })
+		returnIn(t, waitTimeout, func() { require.NoError(t, l.Close()) })
 		<-under.closed
 		require.Equal(t, 4, len(under.logged))
 	}
@@ -241,11 +267,11 @@ func TestLossyAsyncLogConcurrent(t *testing.T) {
 		}()
 	}
 	time.Sleep(time.Millisecond)
-	returnIn(t, 2*time.Second, func() { l.Close() })
+	returnIn(t, waitTimeout, func() { l.Close() })
 	wg.Wait()
 	select {
 	case <-under.closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("file not closed")
 	}
 	close(stop)
@@ -386,11 +412,14 @@ func TestLossyAsyncLogOwnedNoCopy(t *testing.T) {
 	select {
 	case got := <-under.logged:
 		require.Equal(t, []byte("Xine-0"), got)
-	case <-time.After(time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("line was not written")
 	}
-	require.Equal(t, int32(1), atomic.LoadInt32(&released))
+	// Close joins the consumer goroutine: the release that runs just after
+	// the write cannot be observed before that point, so assert it here
+	// instead of right after the line is read from the writer.
 	require.NoError(t, l.Close())
+	require.Equal(t, int32(1), atomic.LoadInt32(&released))
 }
 
 // TestLossyAsyncLogOwnedReleaseExactlyOnce verifies release runs once per line
@@ -406,7 +435,7 @@ func TestLossyAsyncLogOwnedReleaseExactlyOnce(t *testing.T) {
 	}
 	require.NoError(t, l.Close())
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&released) == lines },
-		2*time.Second, time.Millisecond)
+		waitTimeout, time.Millisecond)
 	require.Equal(t, int32(lines), atomic.LoadInt32(&released))
 
 	// a line offered after Close is handed straight back, never written
