@@ -148,3 +148,51 @@ type CFStats struct {
 	// rocksdb.estimate-live-data-size.
 	EstimateLiveDataSize uint64 `json:"estimate_live_data_size" metric:"estimate_live_data_size"`
 }
+
+// Aggregate merges the engine stats of several disks (or several RocksDB
+// instances) into one process-level view.
+//
+// Additive quantities (sizes, counts, running jobs, errors) are summed,
+// other flags are handled corrresponding to their types. Per-column-family
+// details are dropped: CF names are local to one DB instance and cannot be
+// merged across disks.
+func Aggregate(stats ...Stats) Stats {
+	var out Stats
+	for i := range stats {
+		s := &stats[i]
+		out.LiveSstFilesSize += s.LiveSstFilesSize
+
+		out.MemoryUsage.BlockCacheCapacity += s.MemoryUsage.BlockCacheCapacity
+		out.MemoryUsage.BlockCacheUsage += s.MemoryUsage.BlockCacheUsage
+		out.MemoryUsage.BlockCachePinnedUsage += s.MemoryUsage.BlockCachePinnedUsage
+		out.MemoryUsage.EstimateTableReadersMem += s.MemoryUsage.EstimateTableReadersMem
+		out.MemoryUsage.CurSizeAllMemTables += s.MemoryUsage.CurSizeAllMemTables
+
+		out.NumFilesAtLevel0 += s.NumFilesAtLevel0
+		out.NumFilesAtLevel1 += s.NumFilesAtLevel1
+		out.NumImmutableMemTable += s.NumImmutableMemTable
+		out.MemTableFlushPending = out.MemTableFlushPending || s.MemTableFlushPending
+		out.CompactionPending = out.CompactionPending || s.CompactionPending
+		out.EstimatePendingCompactionBytes += s.EstimatePendingCompactionBytes
+		out.EstimateNumKeys += s.EstimateNumKeys
+		out.EstimateLiveDataSize += s.EstimateLiveDataSize
+
+		if s.ActualDelayedWriteRate > out.ActualDelayedWriteRate {
+			out.ActualDelayedWriteRate = s.ActualDelayedWriteRate
+		}
+		out.IsWriteStopped = out.IsWriteStopped || s.IsWriteStopped
+		out.NumRunningFlushes += s.NumRunningFlushes
+		out.NumRunningCompactions += s.NumRunningCompactions
+		out.BackgroundErrors += s.BackgroundErrors
+		out.NumSnapshots += s.NumSnapshots
+		if t := s.OldestSnapshotTime; t != 0 && (out.OldestSnapshotTime == 0 || t < out.OldestSnapshotTime) {
+			out.OldestSnapshotTime = t
+		}
+	}
+
+	// Derived from the aggregated components
+	out.MemoryUsage.EstimatedMemoryUsage = out.MemoryUsage.BlockCacheUsage +
+		out.MemoryUsage.EstimateTableReadersMem + out.MemoryUsage.CurSizeAllMemTables
+
+	return out
+}

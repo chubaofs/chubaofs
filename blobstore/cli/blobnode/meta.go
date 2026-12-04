@@ -20,6 +20,7 @@ import (
 	"github.com/cubefs/cubefs/blobstore/api/blobnode"
 	"github.com/cubefs/cubefs/blobstore/cli/common"
 	"github.com/cubefs/cubefs/blobstore/cli/common/fmt"
+	"github.com/cubefs/cubefs/blobstore/common/kvstat"
 	"github.com/cubefs/cubefs/blobstore/common/proto"
 )
 
@@ -40,6 +41,14 @@ func addCmdMetaStat(cmd *grumble.Command) {
 				return err
 			}
 			fmt.Println(common.Readable(stat))
+			if args.DiskID == 0 {
+				all := make([]kvstat.Stats, 0, len(stat))
+				for _, s := range stat {
+					all = append(all, s)
+				}
+				fmt.Println("Blobnode process:")
+				fmt.Println(common.Readable(kvstat.Aggregate(all...)))
+			}
 			return nil
 		},
 	})

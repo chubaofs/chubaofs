@@ -269,3 +269,99 @@ func statsTypes() []reflect.Type {
 		reflect.TypeOf(CFStats{}),
 	}
 }
+
+func TestAggregate(t *testing.T) {
+	a := Stats{
+		LiveSstFilesSize: 100,
+		MemoryUsage: MemoryUsage{
+			BlockCacheCapacity:      1000,
+			BlockCacheUsage:         100,
+			BlockCachePinnedUsage:   40,
+			EstimateTableReadersMem: 200,
+			CurSizeAllMemTables:     300,
+			EstimatedMemoryUsage:    999, // stale on purpose: must be recomputed
+		},
+		NumFilesAtLevel0:               3,
+		NumFilesAtLevel1:               4,
+		NumImmutableMemTable:           2,
+		EstimatePendingCompactionBytes: 1000,
+		EstimateNumKeys:                10,
+		EstimateLiveDataSize:           500,
+		NumRunningFlushes:              1,
+		NumRunningCompactions:          2,
+		NumSnapshots:                   1,
+		ColumnFamilies:                 []CFStats{{Name: "default"}},
+	}
+	b := Stats{
+		LiveSstFilesSize: 250,
+		MemoryUsage: MemoryUsage{
+			BlockCacheCapacity:      2000,
+			BlockCacheUsage:         400,
+			BlockCachePinnedUsage:   120,
+			EstimateTableReadersMem: 500,
+			CurSizeAllMemTables:     700,
+			EstimatedMemoryUsage:    888, // stale on purpose
+		},
+		NumFilesAtLevel0:               6,
+		NumFilesAtLevel1:               5,
+		NumImmutableMemTable:           4,
+		MemTableFlushPending:           true,
+		CompactionPending:              true,
+		EstimatePendingCompactionBytes: 2000,
+		EstimateNumKeys:                25,
+		EstimateLiveDataSize:           750,
+		ActualDelayedWriteRate:         4096,
+		IsWriteStopped:                 true,
+		NumRunningFlushes:              3,
+		NumRunningCompactions:          1,
+		BackgroundErrors:               2,
+		NumSnapshots:                   4,
+		OldestSnapshotTime:             12345,
+		ColumnFamilies:                 []CFStats{{Name: "data"}},
+	}
+
+	got := Aggregate(a, b)
+
+	require.Equal(t, Stats{
+		LiveSstFilesSize: 350,
+		MemoryUsage: MemoryUsage{
+			BlockCacheCapacity:      3000,
+			BlockCacheUsage:         500,
+			BlockCachePinnedUsage:   160,
+			EstimateTableReadersMem: 700,
+			CurSizeAllMemTables:     1000,
+			EstimatedMemoryUsage:    2200, // 500+700+1000, not 999+888
+		},
+		NumFilesAtLevel0:               9,
+		NumFilesAtLevel1:               9,
+		NumImmutableMemTable:           6,
+		MemTableFlushPending:           true,
+		CompactionPending:              true,
+		EstimatePendingCompactionBytes: 3000,
+		EstimateNumKeys:                35,
+		EstimateLiveDataSize:           1250,
+		ActualDelayedWriteRate:         4096,
+		IsWriteStopped:                 true,
+		NumRunningFlushes:              4,
+		NumRunningCompactions:          3,
+		BackgroundErrors:               2,
+		NumSnapshots:                   5,
+		OldestSnapshotTime:             12345,
+		// ColumnFamilies are intentionally dropped.
+	}, got)
+}
+
+func TestAggregateEmpty(t *testing.T) {
+	require.Equal(t, Stats{}, Aggregate())
+}
+
+func TestAggregateOldestSnapshotTime(t *testing.T) {
+	got := Aggregate(
+		Stats{OldestSnapshotTime: 200},
+		Stats{OldestSnapshotTime: 0},
+		Stats{OldestSnapshotTime: 100},
+	)
+	require.Equal(t, uint64(100), got.OldestSnapshotTime)
+
+	require.Zero(t, Aggregate(Stats{}, Stats{}).OldestSnapshotTime)
+}
